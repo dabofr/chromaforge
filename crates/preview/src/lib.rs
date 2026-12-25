@@ -28,12 +28,33 @@ struct Write {
     key: Hash128,
     img: Arc<Rgba8>,
     cost: usize,
-    /// Coalesces writes in a series until quiet for [`SERIES_QUIET`].
-    series: Option<u64>,
+    what: What,
+}
+
+/// What a queued write is.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum What {
+    /// The picture under its key.
+    Picture,
+    /// One of a series of pictures: they replace each other until the series is quiet for [`SERIES_QUIET`].
+    Series(u64),
+    /// The key is an alias of the picture under `real` ([`PreviewCache::put_latest_with`]). Its record travels with
+    /// it (`None`: there is none), so the picture and the record are written together, and one that is skipped or
+    /// replaced takes the other with it.
+    Alias { real: Hash128, record: Option<Arc<[u8]>> },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 const SERIES_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// An alias's picture and its record, on disk: the record follows the picture, one pair at a time.
+fn write_alias(d: &DiskCache, alias: Hash128, img: &Rgba8, record: Option<&[u8]>) {
+    d.put(alias, img);
+    match record {
+        Some(b) => d.put_data(latest_meta_key(alias), b),
+        None => d.remove_data(latest_meta_key(alias)),
+    }
+}
 
 /// Max photos tracked in memory by alias before the alias map resets (disk files remain).
 const MAX_ALIASES: usize = 1 << 16;
@@ -222,17 +243,17 @@ impl PreviewCache {
     }
 
     pub fn put_deferred_at(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>) {
-        self.put_deferred_in(generation, None, key, img);
+        self.put_deferred_in(generation, What::Picture, key, img);
     }
 
     /// [`Self::put_deferred_at`] for one of a series of images (a photo's view as an edit moves):
     /// in memory at once, and on disk only the last of the series, once it has been quiet for a
     /// moment (a high quality slider drag wrote dozens of intermediate previews).
     pub fn put_deferred_series(self: &Arc<Self>, generation: u64, series: u64, key: Hash128, img: Arc<Rgba8>) {
-        self.put_deferred_in(generation, Some(series), key, img);
+        self.put_deferred_in(generation, What::Series(series), key, img);
     }
 
-    fn put_deferred_in(self: &Arc<Self>, generation: u64, series: Option<u64>, key: Hash128, img: Arc<Rgba8>) {
+    fn put_deferred_in(self: &Arc<Self>, generation: u64, what: What, key: Hash128, img: Arc<Rgba8>) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
@@ -240,7 +261,7 @@ impl PreviewCache {
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
         drop(current);
-        self.write_deferred(generation, series, key, img, c);
+        self.write_deferred(generation, what, key, img, c);
     }
 
     /// `img`, just kept under `real` (by [`Self::put_at`] or [`Self::put_deferred_at`]), is also
@@ -274,12 +295,6 @@ impl PreviewCache {
                 }
             }
         }
-        if let Some(d) = &self.disk {
-            match meta {
-                Some(b) => d.put_data(latest_meta_key(alias), b),
-                None => d.remove_data(latest_meta_key(alias)),
-            }
-        }
         {
             let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
             if a.len() >= MAX_ALIASES && !a.contains_key(&alias) {
@@ -291,10 +306,12 @@ impl PreviewCache {
             // (the photo's only picture of its edit, until its next render: pruned last)
             d.keep_last_one(alias);
             if now || cfg!(target_arch = "wasm32") {
-                d.put(alias, &img);
+                write_alias(d, alias, &img, meta);
             } else {
+                // (the record goes with the picture: written now, a session that ended in between, or a picture
+                // that is skipped or comes later, would leave one next to the other's)
                 let c = cost(&img);
-                self.write_deferred(generation, None, alias, img, c);
+                self.write_deferred(generation, What::Alias { real, record: meta.map(Arc::from) }, alias, img, c);
             }
         }
     }
@@ -357,13 +374,22 @@ impl PreviewCache {
         self.disk.as_ref().is_some_and(|d| d.modified(key).is_some())
     }
 
+    /// Whether `alias` is still the name of `real`'s picture (true when it is not known any more).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn still_names(&self, alias: Hash128, real: Hash128) -> bool {
+        self.aliases.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).is_none_or(|r| *r == real)
+    }
+
     /// Queue `img`'s disk write under `key` for the writer thread (nothing without a disk).
-    fn write_deferred(self: &Arc<Self>, generation: u64, series: Option<u64>, key: Hash128, img: Arc<Rgba8>, c: usize) {
+    fn write_deferred(self: &Arc<Self>, generation: u64, what: What, key: Hash128, img: Arc<Rgba8>, c: usize) {
         let Some(d) = &self.disk else { return };
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (generation, series, c);
-            d.put(key, &img);
+            let _ = (generation, c);
+            match what {
+                What::Picture | What::Series(_) => d.put(key, &img),
+                What::Alias { record, .. } => write_alias(d, key, &img, record.as_deref()),
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -378,7 +404,7 @@ impl PreviewCache {
             }
             let Some(tx) = writer.as_ref() else { return };
             self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Write { generation, key, img, cost: c, series }).is_err() {
+            if tx.send(Write { generation, key, img, cost: c, what }).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 *writer = None;
             }
@@ -401,27 +427,52 @@ impl PreviewCache {
                     if *current == Some(job.generation)
                         && let Some(d) = &me.disk
                     {
-                        d.put(job.key, &job.img);
+                        match &job.what {
+                            What::Picture | What::Series(_) => d.put(job.key, &job.img),
+                            // (an alias that names a later picture by now is left to that one's write)
+                            What::Alias { real, record } => {
+                                if me.still_names(job.key, *real) {
+                                    write_alias(d, job.key, &job.img, record.as_deref());
+                                }
+                            }
+                        }
                     }
                 }
                 queued.fetch_sub(job.cost, Ordering::Relaxed);
             };
             let mut held: std::collections::HashMap<u64, (Write, std::time::Instant)> = std::collections::HashMap::new();
+            // aliases whose picture waits in `held`: alias -> (its write, since when)
+            let mut waiting: std::collections::HashMap<Hash128, (Write, std::time::Instant)> = std::collections::HashMap::new();
             loop {
-                let next = if held.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(SERIES_QUIET / 4) };
+                let next = if held.is_empty() && waiting.is_empty() {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(SERIES_QUIET / 4)
+                };
                 match next {
-                    Ok(job) => match job.series {
-                        Some(series) => {
+                    Ok(job) => match job.what {
+                        What::Series(series) => {
                             // (the image it replaces is never written)
                             if let Some((old, _)) = held.insert(series, (job, std::time::Instant::now())) {
                                 queued.fetch_sub(old.cost, Ordering::Relaxed);
                             }
                         }
-                        None => write(job),
+                        What::Alias { real, .. } => {
+                            // (what the alias named before is not written any more)
+                            if let Some((old, _)) = waiting.remove(&job.key) {
+                                queued.fetch_sub(old.cost, Ordering::Relaxed);
+                            }
+                            if held.values().any(|(w, _)| w.key == real) {
+                                waiting.insert(job.key, (job, std::time::Instant::now()));
+                            } else {
+                                write(job);
+                            }
+                        }
+                        What::Picture => write(job),
                     },
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        for (job, _) in held.into_values() {
+                        for (job, _) in held.into_values().chain(waiting.into_values()) {
                             write(job);
                         }
                         return;
@@ -430,6 +481,17 @@ impl PreviewCache {
                 let quiet: Vec<u64> = held.iter().filter(|(_, (_, at))| at.elapsed() >= SERIES_QUIET).map(|(s, _)| *s).collect();
                 for series in quiet {
                     if let Some((job, _)) = held.remove(&series) {
+                        write(job);
+                    }
+                }
+                // (after the series: an alias whose picture is not held any more has nothing to wait for)
+                let ready: Vec<Hash128> = waiting
+                    .iter()
+                    .filter(|(_, (job, _))| !matches!(&job.what, What::Alias { real, .. } if held.values().any(|(w, _)| w.key == *real)))
+                    .map(|(a, _)| *a)
+                    .collect();
+                for alias in ready {
+                    if let Some((job, _)) = waiting.remove(&alias) {
                         write(job);
                     }
                 }
