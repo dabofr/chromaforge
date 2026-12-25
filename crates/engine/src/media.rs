@@ -3994,8 +3994,8 @@ impl KeptThumb {
     /// `img`, this job's thumbnail kept under `real` (just rendered, or shown from the cache), is also the photo's
     /// kept thumbnail, unless the kept one has this look already at this size or larger. So a cell shown from the
     /// cache keeps what it shows (a thumbnail cached before photos kept one; a look an undo or a reset went back to),
-    /// without a write on every visit or when the filmstrip shows the photo smaller: the record kept with the copy
-    /// names its look and size. (The copy itself is looked for too: the disk cache may have let it go and kept the
+    /// without a write on every visit or when the filmstrip shows the photo smaller: the record kept with it
+    /// names its look and size. (The picture itself is looked for too: the disk cache may have let it go and kept the
     /// record.)
     fn keep(&self, real: Hash128, img: Arc<Rgba8>) {
         let mut record = self.kept_at(0, self.version).predicted().0.to_le_bytes().to_vec();
@@ -8128,6 +8128,40 @@ mod tests {
             want.extend_from_slice(&256u64.to_le_bytes());
             assert_eq!(cache.latest_meta(kept.alias).as_deref(), Some(&want[..]), "{what}: with a record of its own");
         }
+    }
+
+    /// The kept thumbnail is a file that names the picture ([`PreviewCache::put_latest_with`]), so a full cache can let the picture
+    /// go and leave the name and the record: the next time the cell shows the thumbnail it is kept again, and then
+    /// serves the photo when its original is missing, also after an update has changed the thumbnail's own key.
+    #[test]
+    fn a_kept_thumbnail_whose_picture_was_let_go_is_kept_again() {
+        let dir = lcc_testkit::TempDir::new("lc-kept-again");
+        let drained = |c: &PreviewCache| {
+            let t0 = std::time::Instant::now();
+            while c.queued_bytes() > 0 && t0.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let session = |version: u64| {
+            let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 30));
+            let kept = KeptThumb { cache: cache.clone(), generation: cache.generation(), version, ..cache_and_kept(256, version).1 };
+            (cache, kept)
+        };
+        let img = Arc::new(Rgba8::new(256, 170));
+        let (cache, kept) = session(40);
+        let real = kept.kept_at(256, 40).predicted();
+        cache.put(real, img.clone());
+        kept.keep(real, img.clone());
+        drained(&cache);
+        let (cache, kept) = session(40);
+        assert!(cache.has(kept.alias));
+        cache.disk().unwrap().remove(real);
+        assert!(!cache.has(kept.alias) && cache.latest_meta(kept.alias).is_some(), "the record alone is left");
+        kept.keep(real, img);
+        drained(&cache);
+        // (far more versions on than the window an older thumbnail is looked for in)
+        let (_, kept) = session(90);
+        assert_eq!(kept.picture().map(|i| i.width), Some(256));
     }
 
     /// (the record `keep` writes for `k` at `size`)

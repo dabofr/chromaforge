@@ -1,6 +1,8 @@
 //! Disk thumbnail cache: `<dir>/<2 hex>/<32 hex>.lcthumb`, bounded in bytes (pruned oldest-mtime-first to 80% budget).
 //! Temp+rename writes (no fsync); corrupt files are deleted. Uses `.lcthumb` (migrating legacy `.jpg`) and `.nomedia`/tag
 //! so OS galleries ignore it (#610, #1066). Only touches own-shape files (#98); ignores symlinked shards (#1504).
+//! A photo's latest picture is a small file that names the picture's own ([`crate::alias`], #2295), so an `.lcthumb` is
+//! a JPEG or one of those.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lcc_raster::Rgba8;
 
-use crate::Hash128;
+use crate::{Hash128, alias};
 
 const QUALITY: u8 = 90;
 
@@ -200,30 +202,105 @@ impl DiskCache {
         }
     }
 
+    /// The picture kept under `key`: its own, or the one its file points at ([`Self::put_alias`]).
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
         let Some((p, bytes)) = self.read(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        match decode_jpeg(&bytes) {
+        if !alias::is_pointer(&bytes) {
+            return self.picture(key, &p, &bytes);
+        }
+        let target = alias::target_of(&bytes);
+        // (one step only: a pointer to a pointer is as good as damaged)
+        let found = target.and_then(|t| self.read(t).map(|(tp, b)| (t, tp, b))).filter(|(_, _, b)| !alias::is_pointer(b));
+        let Some((real, real_path, real_bytes)) = found else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.drop_pointer(&p, &bytes);
+            return None;
+        };
+        let img = self.picture(real, &real_path, &real_bytes);
+        if img.is_some() {
+            self.used(key, &p);
+        } else {
+            self.drop_pointer(&p, &bytes);
+        }
+        img
+    }
+
+    /// Recency for pruning, without a write for every read: it is remembered here for this session,
+    /// and only a file that was not used for a long while has its date brought forward (for the
+    /// sessions after).
+    fn used(&self, key: Hash128, p: &Path) {
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
+        freshen(p);
+    }
+
+    /// Remove the pointer at `p`, read as `seen`, that leads to no picture. Not when it says something
+    /// else by now, when its picture is there after all, or when that can't be told (a drive that
+    /// fails to answer): only what is known to be of no use goes. Never waits for a write or a count
+    /// in progress: the next read tries again.
+    fn drop_pointer(&self, p: &Path, seen: &[u8]) {
+        let mut total = match self.total.try_lock() {
+            Ok(t) => t,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        // (writes hold the same lock: nothing replaces the pointer or its picture from here on)
+        if read_regular(p).ok().as_deref() != Some(seen) || alias::target_of(seen).is_some_and(|t| !self.leads_nowhere(t)) {
+            return;
+        }
+        if std::fs::remove_file(p).is_err() {
+            return;
+        }
+        if let Some(total) = total.as_mut() {
+            *total = total.saturating_sub(seen.len() as u64);
+            self.known.store(*total, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a pointer to `target` is known to be of no use: no file is there under either name, or
+    /// it is a pointer itself.
+    fn leads_nowhere(&self, target: Hash128) -> bool {
+        let gone = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let p = self.path(target);
+        (gone(&p) && gone(&self.named(target, OLD_EXT))) || read_regular(&p).is_ok_and(|b| alias::is_pointer(&b))
+    }
+
+    /// Whether a picture's own file (not a pointer) is there under `key`. Nothing is read.
+    fn is_picture(&self, key: Hash128) -> bool {
+        let p = self.path(key);
+        let picture = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() != alias::LEN as u64);
+        p.parent().is_some_and(is_real_dir) && (picture(&p) || picture(&self.named(key, OLD_EXT)))
+    }
+
+    /// Whether [`Self::get`] has a picture to read under `key`, without reading it: its file is there and,
+    /// for a pointer, so is the picture's. One look at the file system, and for a file of a pointer's size
+    /// two more and a read of those few bytes: cheap enough for a grid cell. Nothing is changed.
+    pub fn has(&self, key: Hash128) -> bool {
+        let p = self.path(key);
+        let Ok(m) = std::fs::metadata(&p) else { return false };
+        if !m.is_file() || m.len() != alias::LEN as u64 {
+            return m.is_file();
+        }
+        match read_regular(&p) {
+            Ok(b) if alias::is_pointer(&b) => alias::target_of(&b).is_some_and(|t| self.is_picture(t)),
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Decode `bytes`, the file `p` of the picture `key`; one that is no picture is dropped.
+    fn picture(&self, key: Hash128, p: &Path, bytes: &[u8]) -> Option<Rgba8> {
+        match decode_jpeg(bytes) {
             Some(img) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                // Recency for pruning, without a write for every read: it is remembered here for
-                // this session, and only a file that was not used for a long while has its date
-                // brought forward (for the sessions after).
-                self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
-                let now = std::time::SystemTime::now();
-                let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
-                if unused.is_some_and(|d| d > STALE)
-                    && let Ok(f) = std::fs::File::options().write(true).open(&p)
-                {
-                    let _ = f.set_modified(now);
-                }
+                self.used(key, p);
                 Some(img)
             }
             None => {
                 log::warn!("preview cache: dropping unreadable {}", p.display());
-                let _ = std::fs::remove_file(&p);
+                let _ = std::fs::remove_file(p);
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -234,6 +311,16 @@ impl DiskCache {
     /// only (no decode, no hit counted, nothing written): whether a preview is there and big
     /// enough, without loading it.
     pub fn dims(&self, key: Hash128) -> Option<(usize, usize)> {
+        let head = self.head(key)?;
+        if alias::is_pointer(&head) {
+            // (a pointer it leads to is no JPEG: `None`)
+            return jpeg_dims(&self.head(alias::target_of(&head)?)?);
+        }
+        jpeg_dims(&head)
+    }
+
+    /// The first [`HEADER_BYTES`] of `key`'s file.
+    fn head(&self, key: Hash128) -> Option<Vec<u8>> {
         use std::io::Read;
         let p = self.path(key);
         if !p.parent().is_some_and(is_real_dir) {
@@ -242,7 +329,7 @@ impl DiskCache {
         let f = std::fs::File::open(&p).or_else(|_| std::fs::File::open(self.named(key, OLD_EXT))).ok()?;
         let mut head = Vec::with_capacity(HEADER_BYTES as usize);
         f.take(HEADER_BYTES).read_to_end(&mut head).ok()?;
-        jpeg_dims(&head)
+        Some(head)
     }
 
     pub fn put(&self, key: Hash128, img: &Rgba8) {
@@ -252,6 +339,34 @@ impl DiskCache {
         }
         let Some(bytes) = encode_jpeg(img) else { return };
         self.write(self.path(key), &bytes);
+    }
+
+    /// Keep `img`, the picture of `real`, under `alias` too, as a small file that names `real`
+    /// ([`crate::alias`]): the picture is on disk once. It is written under `real` first when it is not
+    /// there (its own write was skipped, or a full cache let it go), so the pointer never comes before
+    /// its picture; then `record` (its key and bytes, [`Self::put_data`]); then the pointer. The cache is
+    /// trimmed only after all of them, when the pointer protects the picture ([`Self::prune`]).
+    /// Whatever was under `alias` is replaced: another pointer, or the picture itself (what builds before
+    /// these files wrote). `false`: nothing points at `real` (a picture that can't be kept, a full disk).
+    pub fn put_alias(&self, alias: Hash128, real: Hash128, img: &Rgba8, record: Option<(Hash128, &[u8])>) -> bool {
+        if self.is_picture(real) {
+            // (made long ago and used again now)
+            freshen(&self.path(real));
+        } else {
+            if img.width.max(img.height) > MAX_EDGE {
+                return false;
+            }
+            let Some(bytes) = encode_jpeg(img) else { return false };
+            if !self.write_file(&self.path(real), &bytes) {
+                return false;
+            }
+        }
+        if let Some((key, bytes)) = record {
+            self.write_file(&self.named(key, DATA_EXT), bytes);
+        }
+        let done = alias == real || self.write_file(&self.path(alias), &alias::pointer_to(real));
+        self.trim();
+        done
     }
 
     /// The record kept under `key` with [`Self::put_data`] (`None`: there is none). A read
@@ -267,14 +382,7 @@ impl DiskCache {
             return None;
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
-        self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
-        let now = std::time::SystemTime::now();
-        let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
-        if unused.is_some_and(|d| d > STALE)
-            && let Ok(f) = std::fs::File::options().write(true).open(&p)
-        {
-            let _ = f.set_modified(now);
-        }
+        self.used(key, &p);
         Some(bytes)
     }
 
@@ -304,12 +412,27 @@ impl DiskCache {
     /// Write `bytes` to the cache file `p` (via temp + rename) and trim the cache when that takes
     /// it over its budget.
     fn write(&self, p: PathBuf, bytes: &[u8]) {
-        let Some(parent) = p.parent() else { return };
+        if self.write_file(&p, bytes) {
+            self.trim();
+        }
+    }
+
+    /// Prune the cache when it is over its budget.
+    fn trim(&self) {
+        // (not while the pictures to keep last are being worked out: the first write after prunes)
+        if self.known_size().is_some_and(|b| b > self.budget()) && !self.is_keep_last_pending() {
+            self.prune();
+        }
+    }
+
+    /// [`Self::write`] without the trim: whether the file was written.
+    fn write_file(&self, p: &Path, bytes: &[u8]) -> bool {
+        let Some(parent) = p.parent() else { return false };
         // a folder the cache makes for itself says that it is a cache; one that was there
         // already may hold somebody's files, and is not declared one
         let made = !self.dir.exists();
         if std::fs::create_dir_all(parent).is_err() || !is_real_dir(parent) {
-            return;
+            return false;
         }
         if made {
             let _ = write_fresh(&self.dir.join(TAG), tag_text().as_bytes());
@@ -318,21 +441,16 @@ impl DiskCache {
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
         let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
-        let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
+        let old_len = std::fs::metadata(p).map_or(0, |m| m.len());
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
-        if write_fresh(&tmp, bytes).is_err() || std::fs::rename(&tmp, &p).is_err() {
+        if write_fresh(&tmp, bytes).is_err() || std::fs::rename(&tmp, p).is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return;
+            return false;
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
         *used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
         self.known.store(*used, Ordering::Relaxed);
-        let over = *used > self.budget();
-        drop(total);
-        // (not while the pictures to keep last are being worked out: the first write after prunes)
-        if over && !self.is_keep_last_pending() {
-            self.prune();
-        }
+        true
     }
 
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
@@ -469,13 +587,30 @@ impl DiskCache {
 
     /// Remove least recently used files until the cache is at most 80 % of its budget: by the
     /// date of each file, the ones read in this session later, the ones to keep last
-    /// ([`Self::keep_last`]) last of all.
+    /// ([`Self::keep_last`]) last of all. A picture that a file kept last or read in this session points
+    /// at ([`Self::put_alias`]) goes no sooner than that file.
     pub fn prune(&self) {
         let mut files = self.scan();
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let target = self.budget() / 5 * 4;
-        let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // (asked of the files, here only: which picture an alias names changes with each render, and the aliases to
+        // keep last are given by the thousand as a library opens, which must not read a file for each)
+        for (p, _, _) in files.iter().filter(|f| f.1 == alias::LEN as u64) {
+            let Some(key) = key_of(p) else { continue };
+            let (kept, in_use) = (last.contains(&key), read.contains(&key));
+            if (kept || in_use)
+                && let Some(real) = read_regular(p).ok().and_then(|b| alias::target_of(&b))
+            {
+                if kept {
+                    last.insert(real.0);
+                }
+                if in_use {
+                    read.insert(real.0);
+                }
+            }
+        }
         let in_use = |p: &Path| key_of(p).is_some_and(|k| read.contains(&k));
         let kept = |p: &Path| key_of(p).is_some_and(|k| last.contains(&k));
         files.sort_by_cached_key(|f| (kept(&f.0), in_use(&f.0), f.2));
@@ -536,7 +671,8 @@ impl DiskCache {
         b
     }
 
-    /// When the file of `key` was last written or read (`None`: not on disk).
+    /// When the file of `key` was last written or read (`None`: not on disk). For a pointer
+    /// ([`Self::put_alias`]) the pointer's own, whether its picture is there or not ([`Self::has`]).
     pub fn modified(&self, key: Hash128) -> Option<std::time::SystemTime> {
         std::fs::metadata(self.path(key)).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok())
     }
@@ -570,6 +706,17 @@ impl DiskCache {
 /// [`DiskCache::known`] before the first scan.
 const UNKNOWN: u64 = u64::MAX;
 
+/// Bring the date of a file that is used now forward, when it was not used for longer than [`STALE`].
+fn freshen(p: &Path) {
+    let now = std::time::SystemTime::now();
+    let unused = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
+    if unused.is_some_and(|d| d > STALE)
+        && let Ok(f) = std::fs::File::options().write(true).open(p)
+    {
+        let _ = f.set_modified(now);
+    }
+}
+
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
@@ -590,8 +737,8 @@ fn is_shard_name(s: &str) -> bool {
 }
 
 /// Whether `name` inside shard directory `shard` is a file this cache wrote: `<32 hex>.lcthumb`
-/// (whose first two digits are the shard), the `<32 hex>.jpg` it wrote before, a record
-/// `<32 hex>.lcdata` ([`DiskCache::put_data`]), or a
+/// (whose first two digits are the shard; a JPEG or a pointer to one, [`crate::alias`]), the
+/// `<32 hex>.jpg` it wrote before, a record `<32 hex>.lcdata` ([`DiskCache::put_data`]), or a
 /// `<32 hex>.tmp<alphanumeric>` temp file of [`DiskCache::put`]. Anything else in the cache
 /// directory belongs to someone else.
 pub fn is_cache_file(shard: &str, name: &str) -> bool {

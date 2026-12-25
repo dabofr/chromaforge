@@ -1186,7 +1186,7 @@ fn background_jobs_leave_workers_free() {
 }
 
 /// A photo's latest picture is found by its alias whatever settings it was made with, from memory
-/// (kept once) or, in the next session, from its own file, with the record kept beside it.
+/// (kept once) or, in the next session, from disk, with the record kept beside it.
 #[test]
 fn the_latest_picture_is_found_by_its_alias_in_memory_and_next_session_on_disk() {
     let dir = temp_dir("latest");
@@ -1320,4 +1320,358 @@ fn truncated_cache_files_are_misses_that_go() {
         assert!(d.dims(k).is_none());
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn entry(dir: &std::path::Path, key: Hash128) -> std::path::PathBuf {
+    let hex = key.to_string();
+    dir.join(&hex[..2]).join(format!("{hex}.lcthumb"))
+}
+
+fn drained(cache: &PreviewCache) {
+    assert!(eventually(30, || cache.queued_bytes() == 0), "the queue drains");
+}
+
+/// The size the cache tells is the size of its files, and stays so for a cache that counts them afresh.
+fn assert_counted(d: &DiskCache) {
+    assert_eq!(d.size(), cache_bytes_on_disk(d.dir()));
+}
+
+/// Issue #2295: a photo's latest picture was written a second time, whole, under its alias (and a third for its kept
+/// thumbnail), so more than half of a full cache was copies. However it is written, the picture is on disk once.
+#[test]
+fn a_picture_with_aliases_is_on_disk_once() {
+    for now in [true, false] {
+        let dir = temp_dir(&format!("alias-once-{now}"));
+        let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+        let img = Arc::new(gradient(320, 200, 3));
+        let one = encode_jpeg(&img).unwrap().len() as u64;
+        let (real, latest, kept) = (hash_bytes(b"thumb"), hash_bytes(b"latest"), hash_bytes(b"kept"));
+        let g = cache.generation();
+        cache.put_at(g, real, img.clone());
+        cache.put_latest(g, latest, real, img.clone(), now);
+        cache.put_latest(g, kept, real, img.clone(), now);
+        drained(&cache);
+        let bytes = cache_bytes_on_disk(&dir);
+        assert!(bytes >= one && bytes * 10 < one * 12, "now {now}: {bytes} bytes for a picture of {one}");
+        assert_counted(cache.disk().unwrap());
+        let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+        for key in [real, latest, kept] {
+            assert!(next.has(key));
+            assert_eq!(next.dims(key), Some((320, 200)));
+            assert_eq!(next.get(key).unwrap().as_bytes(), decode_jpeg(&encode_jpeg(&img).unwrap()).unwrap().as_bytes());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The next render's picture takes the alias over; the one before stays under its own key.
+#[test]
+fn an_alias_follows_the_latest_picture() {
+    let dir = temp_dir("alias-moves");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let (alias, first, second) = (hash_bytes(b"a"), hash_bytes(b"1"), hash_bytes(b"2"));
+    let g = cache.generation();
+    for (real, w) in [(first, 40), (second, 60)] {
+        let img = Arc::new(gradient(w, 20, 1));
+        cache.put_at(g, real, img.clone());
+        cache.put_latest_with(g, alias, real, img, true, Some(&[w as u8]));
+    }
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    let (img, record) = next.get_latest_with(alias).unwrap();
+    assert_eq!((img.width, record.as_deref()), (60, Some(&[60u8][..])));
+    assert_eq!(next.get(first).map(|i| i.width), Some(40));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A pointer whose picture was let go (or removed) is a miss that goes: `has` says so before it is read (a kept
+/// thumbnail is then written again), nothing panics, and the size stays that of the files.
+#[test]
+fn an_alias_whose_picture_is_gone_is_a_miss_that_goes() {
+    let dir = temp_dir("alias-orphan");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let (alias, real) = (hash_bytes(b"alias"), hash_bytes(b"real"));
+    let img = Arc::new(gradient(40, 30, 1));
+    let g = cache.generation();
+    cache.put_at(g, real, img.clone());
+    cache.put_latest(g, alias, real, img.clone(), true);
+    let next = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let d = next.disk().unwrap();
+    assert_counted(d);
+    assert!(next.remove(real));
+    assert!(entry(&dir, alias).is_file() && !next.has(alias), "the pointer alone is no picture");
+    assert!(next.dims(alias).is_none());
+    assert!(next.get_latest(alias).is_none());
+    assert!(!entry(&dir, alias).exists(), "of no use: gone");
+    assert_eq!(cache_bytes_on_disk(&dir), 0);
+    assert_counted(d);
+    // given again without its picture on disk (a write that was skipped): the alias's own write brings it
+    next.put_latest(next.generation(), alias, real, img, false);
+    drained(&next);
+    let last = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    assert!(last.has(alias) && last.get(real).is_some() && last.get_latest(alias).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Hostile pointers (cut short at every length, any byte changed, a version of another build, one that points at itself or
+/// at another pointer, a picture that is damaged) are misses that go, never a panic, and take nothing else with them.
+#[test]
+fn damaged_and_chained_pointers_are_misses_that_go() {
+    let dir = temp_dir("alias-hostile");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let (alias, real) = (hash_bytes(b"alias"), hash_bytes(b"real"));
+    let img = gradient(40, 30, 1);
+    assert!(d.put_alias(alias, real, &img, None));
+    let good = std::fs::read(entry(&dir, alias)).unwrap();
+    assert_eq!(good.len(), alias::LEN);
+    assert!(decode_jpeg(&good).is_none(), "a build from before pointers sees an unreadable thumbnail");
+    let mut bad: Vec<Vec<u8>> = (0..good.len()).map(|n| good[..n].to_vec()).collect();
+    bad.extend((0..good.len()).map(|i| {
+        let mut b = good.clone();
+        b[i] ^= 0x41;
+        b
+    }));
+    bad.push([&good[..], b"more"].concat());
+    bad.push(vec![0; alias::LEN]);
+    bad.push(alias::pointer_to(alias));
+    let other = hash_bytes(b"another pointer");
+    bad.push(alias::pointer_to(other));
+    for (i, bytes) in bad.iter().enumerate() {
+        assert!(d.put_alias(other, real, &img, None));
+        std::fs::write(entry(&dir, alias), bytes).unwrap();
+        let fresh = DiskCache::new(&dir, 1 << 30);
+        assert!(fresh.dims(alias).is_none(), "case {i}");
+        if alias::is_pointer(bytes) && bytes.len() == alias::LEN {
+            assert!(!fresh.has(alias), "case {i}");
+        }
+        assert!(fresh.get(alias).is_none(), "case {i}");
+        assert!(!entry(&dir, alias).exists(), "case {i}: gone");
+        assert!(fresh.get(other).is_some() && fresh.get(real).is_some(), "case {i}: the others stay");
+    }
+    // the picture is damaged: it goes, and its pointer with it
+    assert!(d.put_alias(alias, real, &img, None));
+    std::fs::write(entry(&dir, real), b"\xFF\xD8 not a picture, and longer than a pointer is").unwrap();
+    assert!(d.get(alias).is_none());
+    assert!(!entry(&dir, alias).exists() && !entry(&dir, real).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A pointer whose picture can't be read for now (a folder in its place here) is a miss that stays: only what is known to be of
+/// no use is removed. So is one read while a write or a count holds the size: a read never waits for that.
+#[test]
+fn a_pointer_is_removed_only_when_its_picture_is_known_to_be_gone() {
+    let dir = temp_dir("alias-unknown");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let (alias, real) = (hash_bytes(b"alias"), hash_bytes(b"real"));
+    assert!(d.put_alias(alias, real, &gradient(40, 30, 1), None));
+    std::fs::remove_file(entry(&dir, real)).unwrap();
+    std::fs::create_dir(entry(&dir, real)).unwrap();
+    assert!(d.get(alias).is_none() && !d.has(alias));
+    assert!(entry(&dir, alias).exists(), "not known to be gone");
+    std::fs::remove_dir(entry(&dir, real)).unwrap();
+    {
+        let _writing = d.hold_count();
+        assert!(d.get(alias).is_none(), "answered at once");
+    }
+    assert!(entry(&dir, alias).exists());
+    assert!(d.get(alias).is_none());
+    assert!(!entry(&dir, alias).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An alias written by a build before pointers is the picture itself: it is read as it was, and is replaced by a
+/// pointer when the alias is next given (the size follows).
+#[test]
+fn an_alias_from_before_pointers_is_read_and_replaced() {
+    let dir = temp_dir("alias-before");
+    let (alias, real) = (hash_bytes(b"alias"), hash_bytes(b"real"));
+    let img = Arc::new(gradient(320, 200, 1));
+    DiskCache::new(&dir, 1 << 30).put(alias, &img);
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    assert!(cache.has(alias));
+    assert_eq!(cache.get_latest(alias).map(|i| i.width), Some(320));
+    let g = cache.generation();
+    cache.put_at(g, real, img.clone());
+    let two = cache.disk().unwrap().size();
+    cache.put_latest(g, alias, real, img, true);
+    assert_eq!(std::fs::metadata(entry(&dir, alias)).unwrap().len(), alias::LEN as u64);
+    assert_eq!(cache.disk().unwrap().size(), two / 2 + alias::LEN as u64);
+    assert_counted(cache.disk().unwrap());
+    // a picture still under the name thumbnails had before is a picture too: not written again
+    std::fs::rename(entry(&dir, real), entry(&dir, real).with_extension("jpg")).unwrap();
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    assert!(next.has(alias) && next.dims(alias).is_some());
+    assert!(next.get_latest(alias).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a full cache lets go last is the picture, not only the file that names it: for an alias given in this session, for
+/// one named as the library opens (the picture's key is not known then), and for one read in this session.
+#[test]
+fn a_full_cache_lets_an_aliass_picture_go_with_the_alias() {
+    for how in ["given", "named at open", "read"] {
+        let dir = temp_dir(&format!("alias-prune-{}", how.replace(' ', "-")));
+        let (alias, real, before) = (hash_bytes(b"alias"), hash_bytes(b"real"), hash_bytes(b"an earlier edit"));
+        let g = Arc::new(gradient(32, 32, 0));
+        let others: Vec<Hash128> = (0..9u8).map(|i| hash_bytes(&[i, 5])).collect();
+        let first = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+        for r in [before, real] {
+            first.put(r, g.clone());
+            first.put_latest(first.generation(), alias, r, g.clone(), true);
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for k in [before, real, alias] {
+            std::fs::File::options().write(true).open(entry(&dir, k)).unwrap().set_modified(old).unwrap();
+        }
+        for (i, k) in others.iter().enumerate() {
+            first.put(*k, Arc::new(gradient(32, 32, i as u8)));
+        }
+        let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+        let cache = if how == "given" { &*first } else { &next };
+        let d = cache.disk().unwrap();
+        match how {
+            "named at open" => d.keep_last([alias]),
+            "read" => assert!(cache.get_latest(alias).is_some()),
+            _ => {}
+        }
+        d.set_budget(d.size() / 11 * 4);
+        d.prune();
+        assert!(others.iter().filter(|k| d.modified(**k).is_some()).count() <= 3, "{how}: the cache was pruned");
+        assert!(d.modified(real).is_some() && d.has(alias), "{how}: the oldest picture stays, its alias is kept");
+        assert!(d.modified(before).is_none(), "{how}: what the alias named before is a picture like another");
+        assert_counted(d);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A read through an alias counts as a use of the picture, for the sessions after too: a file not used for longer than a week gets
+/// today's date.
+#[test]
+fn reading_an_alias_keeps_its_picture_young() {
+    let dir = temp_dir("alias-young");
+    let d = DiskCache::new(&dir, 1 << 30);
+    let (alias, real) = (hash_bytes(b"alias"), hash_bytes(b"real"));
+    assert!(d.put_alias(alias, real, &gradient(32, 32, 0), None));
+    let old = std::time::SystemTime::now() - disk::STALE * 3;
+    let age = |k| modified(&entry(&dir, k)).elapsed().unwrap_or_default();
+    for read in [true, false] {
+        for k in [alias, real] {
+            std::fs::File::options().write(true).open(entry(&dir, k)).unwrap().set_modified(old).unwrap();
+        }
+        // (a picture given again, an undo's, is used again as well)
+        if read {
+            assert!(d.get(alias).is_some());
+        } else {
+            assert!(d.put_alias(alias, real, &gradient(32, 32, 0), None));
+        }
+        assert!(age(alias) < disk::STALE && age(real) < disk::STALE, "read {read}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A slider drag at full quality: each render is the photo's latest view. The alias waits for the series, so the disk gets the
+/// last picture once, none of those before it, and the record of that one.
+#[test]
+fn an_alias_of_a_series_is_written_with_its_last_picture() {
+    let dir = temp_dir("alias-series");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let alias = hash_bytes(b"latest view");
+    let real = |i: u8| hash_bytes(&[b'v', i]);
+    for i in 0..12u8 {
+        let img = Arc::new(gradient(64 + usize::from(i), 48, i));
+        cache.put_deferred_series(g, 1, real(i), img.clone());
+        cache.put_latest_with(g, alias, real(i), img, false, Some(&[i]));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drained(&cache);
+    let writes = cache.disk().unwrap().writes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(writes, 3, "the picture, its record, the pointer");
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    assert!((0..11).all(|i| !next.has(real(i))), "none of the ones it replaced");
+    let (img, record) = next.get_latest_with(alias).unwrap();
+    assert_eq!((img.width, record.as_deref()), (75, Some(&[11u8][..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two aliases in one series (the photo with its crop, then at once without): the first one's picture never comes from the series,
+/// so its alias brings it.
+#[test]
+fn an_alias_whose_picture_was_replaced_in_its_series_brings_it() {
+    let dir = temp_dir("alias-replaced");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    for (name, w) in [(b"cropped", 40), (b"whole  ", 60)] {
+        let img = Arc::new(gradient(w, 30, 1));
+        let (alias, real) = (hash_bytes(name), hash_bytes(&[name.as_slice(), b"real"].concat()));
+        cache.put_deferred_series(g, 1, real, img.clone());
+        cache.put_latest(g, alias, real, img, false);
+    }
+    drained(&cache);
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    assert_eq!(next.get_latest(hash_bytes(b"cropped")).map(|i| i.width), Some(40));
+    assert_eq!(next.get_latest(hash_bytes(b"whole  ")).map(|i| i.width), Some(60));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A write that was queued does not take the alias back from a later picture written at once (a preview build).
+#[test]
+fn a_queued_alias_write_never_undoes_a_later_one() {
+    let dir = temp_dir("alias-late");
+    let cache = Arc::new(PreviewCache::with_disk(1 << 24, &dir, 1 << 30));
+    let g = cache.generation();
+    let (alias, early, late) = (hash_bytes(b"alias"), hash_bytes(b"early"), hash_bytes(b"late"));
+    let img = |w| Arc::new(gradient(w, 30, 1));
+    cache.put_deferred_series(g, 1, early, img(40));
+    cache.put_latest_with(g, alias, early, img(40), false, Some(b"early"));
+    cache.put_at(g, late, img(60));
+    cache.put_latest_with(g, alias, late, img(60), true, Some(b"late"));
+    drained(&cache);
+    let next = PreviewCache::with_disk(1 << 24, &dir, 1 << 30);
+    let (got, record) = next.get_latest_with(alias).unwrap();
+    assert_eq!((got.width, record.as_deref()), (60, Some(&b"late"[..])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A picture the cache doesn't keep (larger than it reads back) gets no pointer to nothing.
+#[test]
+fn a_picture_too_large_to_keep_gets_no_pointer() {
+    let dir = temp_dir("alias-large");
+    let d = DiskCache::new(&dir, 1 << 30);
+    assert!(!d.put_alias(hash_bytes(b"alias"), hash_bytes(b"real"), &gradient(disk::MAX_EDGE + 1, 2, 1), Some((hash_bytes(b"r"), b"r"))));
+    assert_eq!(cache_bytes_on_disk(&dir), 0);
+}
+
+/// Aliases written, read and pruned on several threads at once: no panic, no deadlock, the size stays that of the files, and
+/// every alias that says it has a picture has one.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn aliases_hold_up_side_by_side_with_pruning() {
+    let dir = temp_dir("alias-threads");
+    let one = encode_jpeg(&gradient(48, 48, 1)).unwrap().len() as u64;
+    let cache = Arc::new(PreviewCache::with_disk(1 << 12, &dir, one * 12));
+    std::thread::scope(|s| {
+        for t in 0..4u8 {
+            let cache = &cache;
+            s.spawn(move || {
+                for i in 0..120u8 {
+                    let g = cache.generation();
+                    let img = Arc::new(gradient(48, 48, i));
+                    let (alias, real) = (hash_bytes(&[i % 7, 1]), hash_bytes(&[i, t, 2]));
+                    cache.put_at(g, real, img.clone());
+                    cache.put_latest_with(g, alias, real, img, i % 2 == 0, Some(&[i]));
+                    let _ = cache.get_latest_with(hash_bytes(&[(i + 3) % 7, 1]));
+                    let _ = cache.has(alias);
+                }
+            });
+        }
+    });
+    drained(&cache);
+    let d = cache.disk().unwrap();
+    d.prune();
+    assert_counted(d);
+    for i in 0..7u8 {
+        let alias = hash_bytes(&[i, 1]);
+        assert_eq!(d.has(alias), d.get(alias).is_some());
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
