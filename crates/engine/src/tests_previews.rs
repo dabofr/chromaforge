@@ -150,6 +150,46 @@ fn one_to_one_previews_are_discarded_on_their_own() {
     assert_eq!(r["removed"], 0, "nothing left to discard");
 }
 
+/// Issue #2295: a built photo's view was on disk twice and its thumbnail three times (its own file, the photo's latest
+/// thumbnail and the one kept for a missing original). Each picture is there once, and the next session finds it by each
+/// of its names. Discarding a 1:1 preview gives its space back, also when it is the photo's latest view: the latest thumbnail
+/// is then what an edit shows first.
+#[test]
+fn built_previews_are_on_disk_once_and_found_by_every_name_next_session() {
+    use crate::media::{kept_thumb_key, latest_thumb_key, latest_view_key};
+    let _keys = crate::sensor_maps::keep_generation();
+    let dir = lcc_testkit::TempDir::new("lc-previews-once");
+    let (mut s, ids) = decoded_photos(1, 3000, 2000, crate::media::SourceLevel::Full);
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    let id = ids[0];
+    let p = s.catalog.photo(id).unwrap().clone();
+    s.execute("library.buildPreviews", &json!({"size": "full", "ids": [id.0], "wait": true})).unwrap();
+    // (the kept thumbnail is written by the cache's own thread)
+    let t0 = std::time::Instant::now();
+    while s.media.rendered.queued_bytes() > 0 && t0.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pictures = || -> Vec<Vec<u8>> {
+        let shards = std::fs::read_dir(&*dir).unwrap().flatten().filter(|e| e.path().is_dir());
+        let files = shards.flat_map(|e| std::fs::read_dir(e.path()).unwrap().flatten());
+        let thumbs = files.map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == lcc_preview::disk::EXT));
+        thumbs.map(|f| std::fs::read(f).unwrap()).filter(|b| b.starts_with(&[0xff, 0xd8])).collect()
+    };
+    assert_eq!(pictures().len(), 2, "the view and the thumbnail");
+    let next = || std::sync::Arc::new(lcc_preview::PreviewCache::with_disk(64 << 20, &dir, 1 << 30));
+    let edge = |c: &std::sync::Arc<lcc_preview::PreviewCache>, k| c.get_latest(k).map(|i| i.width.max(i.height));
+    let cache = next();
+    assert_eq!(edge(&cache, latest_view_key(&p, true)), Some(3000));
+    let thumb = edge(&cache, latest_thumb_key(&p));
+    assert!(thumb.is_some_and(|e| e < 3000) && edge(&cache, kept_thumb_key(&p)) == thumb);
+    let r = s.execute("library.discardPreviews", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["removed"], 1);
+    assert_eq!(pictures().len(), 1, "no copy of the 1:1 preview stays");
+    let cache = next();
+    assert!(!cache.has(latest_view_key(&p, true)) && edge(&cache, latest_view_key(&p, true)).is_none());
+    assert_eq!(edge(&cache, latest_thumb_key(&p)), thumb);
+}
+
 /// A build's discard of 1:1 previews past their time looks at the dates on disk on the build's own thread, not on the
 /// thread that started it (the UI's): 600 ms of the frame the loupe opened in on a 3,400-photo library
 /// (CULL-SPEED-DISCARD-OFF-UI). It still runs, before the build's renders.

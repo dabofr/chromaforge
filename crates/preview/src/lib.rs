@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod alias;
 pub mod disk;
 pub mod hash;
 mod legacy;
@@ -28,8 +29,18 @@ struct Write {
     key: Hash128,
     img: Arc<Rgba8>,
     cost: usize,
-    /// Coalesces writes in a series until quiet for [`SERIES_QUIET`].
-    series: Option<u64>,
+    what: What,
+}
+
+/// What a queued write is.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+enum What {
+    /// The picture under its key.
+    Picture,
+    /// One of a series of pictures: they replace each other until the series is quiet for [`SERIES_QUIET`].
+    Series(u64),
+    /// The key is an alias of the picture under `real` ([`PreviewCache::put_latest_with`]), with its record.
+    Alias { real: Hash128, record: Option<Arc<[u8]>> },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -222,17 +233,17 @@ impl PreviewCache {
     }
 
     pub fn put_deferred_at(self: &Arc<Self>, generation: u64, key: Hash128, img: Arc<Rgba8>) {
-        self.put_deferred_in(generation, None, key, img);
+        self.put_deferred_in(generation, What::Picture, key, img);
     }
 
     /// [`Self::put_deferred_at`] for one of a series of images (a photo's view as an edit moves):
     /// in memory at once, and on disk only the last of the series, once it has been quiet for a
     /// moment (a high quality slider drag wrote dozens of intermediate previews).
     pub fn put_deferred_series(self: &Arc<Self>, generation: u64, series: u64, key: Hash128, img: Arc<Rgba8>) {
-        self.put_deferred_in(generation, Some(series), key, img);
+        self.put_deferred_in(generation, What::Series(series), key, img);
     }
 
-    fn put_deferred_in(self: &Arc<Self>, generation: u64, series: Option<u64>, key: Hash128, img: Arc<Rgba8>) {
+    fn put_deferred_in(self: &Arc<Self>, generation: u64, what: What, key: Hash128, img: Arc<Rgba8>) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
@@ -240,15 +251,18 @@ impl PreviewCache {
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
         drop(current);
-        self.write_deferred(generation, series, key, img, c);
+        self.write_deferred(generation, what, key, img, c);
     }
 
     /// `img`, just kept under `real` (by [`Self::put_at`] or [`Self::put_deferred_at`]), is also
     /// its photo's latest picture of a kind: `alias` names it whatever the settings it was made
     /// with (an edited photo whose preview for its current settings is not there yet shows its last
     /// rendered picture, never the camera's unedited JPEG). In memory the alias points at `real`
-    /// (the picture is kept once); on disk it is a file of its own, so the next session has it too.
-    /// `now`: written before this returns (a preview build), else by the cache's writer thread.
+    /// (the picture is kept once), and on disk too, where the alias is a small file that names `real`
+    /// ([`DiskCache::put_alias`], issue #2295), so the next session has it.
+    /// `now`: written before this returns (a preview build), else by the cache's writer thread, once
+    /// `real`'s own picture is there (one of a series waits for the series, and the last one counts).
+    /// Removing `real` ([`Self::remove`]) takes the alias's picture with it.
     pub fn put_latest(self: &Arc<Self>, generation: u64, alias: Hash128, real: Hash128, img: Arc<Rgba8>, now: bool) {
         self.put_latest_with(generation, alias, real, img, now, None);
     }
@@ -274,11 +288,10 @@ impl PreviewCache {
                 }
             }
         }
-        if let Some(d) = &self.disk {
-            match meta {
-                Some(b) => d.put_data(latest_meta_key(alias), b),
-                None => d.remove_data(latest_meta_key(alias)),
-            }
+        if let Some(d) = &self.disk
+            && meta.is_none()
+        {
+            d.remove_data(latest_meta_key(alias));
         }
         {
             let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,16 +304,18 @@ impl PreviewCache {
             // (the photo's only picture of its edit, until its next render: pruned last)
             d.keep_last_one(alias);
             if now || cfg!(target_arch = "wasm32") {
-                d.put(alias, &img);
+                d.put_alias(alias, real, &img, meta.map(|b| (latest_meta_key(alias), b)));
             } else {
+                // (the record goes with the pointer: written before it, a session that ended in between would leave the
+                // next one the earlier picture with this one's record)
                 let c = cost(&img);
-                self.write_deferred(generation, None, alias, img, c);
+                self.write_deferred(generation, What::Alias { real, record: meta.map(Arc::from) }, alias, img, c);
             }
         }
     }
 
     /// The latest picture kept under `alias` ([`Self::put_latest`]): from memory when the picture it
-    /// points at is still there, else from its own file on disk (then kept in memory under the alias).
+    /// points at is still there, else from disk through its file there (then kept in memory under the alias).
     pub fn get_latest(&self, alias: Hash128) -> Option<Arc<Rgba8>> {
         self.get_latest_with(alias).map(|(img, _)| img)
     }
@@ -342,7 +357,8 @@ impl PreviewCache {
     }
 
     /// Whether a picture is kept under `key` or as the latest picture `key` aliases, in memory or on
-    /// disk, without reading it (a file's existence is looked up): cheap enough for a grid cell.
+    /// disk, without reading it ([`DiskCache::has`]: the files' existence is looked up, an alias's picture
+    /// included, since a full cache may have let that go and kept the alias): cheap enough for a grid cell.
     pub fn has(&self, key: Hash128) -> bool {
         if self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
             return false;
@@ -354,16 +370,27 @@ impl PreviewCache {
                 return true;
             }
         }
-        self.disk.as_ref().is_some_and(|d| d.modified(key).is_some())
+        self.disk.as_ref().is_some_and(|d| d.has(key))
+    }
+
+    /// Whether `alias` is still the name of `real`'s picture (true when it is not known any more).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn still_names(&self, alias: Hash128, real: Hash128) -> bool {
+        self.aliases.lock().unwrap_or_else(|e| e.into_inner()).get(&alias).is_none_or(|r| *r == real)
     }
 
     /// Queue `img`'s disk write under `key` for the writer thread (nothing without a disk).
-    fn write_deferred(self: &Arc<Self>, generation: u64, series: Option<u64>, key: Hash128, img: Arc<Rgba8>, c: usize) {
+    fn write_deferred(self: &Arc<Self>, generation: u64, what: What, key: Hash128, img: Arc<Rgba8>, c: usize) {
         let Some(d) = &self.disk else { return };
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (generation, series, c);
-            d.put(key, &img);
+            let _ = (generation, c);
+            match what {
+                What::Picture | What::Series(_) => d.put(key, &img),
+                What::Alias { real, record } => {
+                    d.put_alias(key, real, &img, record.as_deref().map(|b| (latest_meta_key(key), b)));
+                }
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -378,7 +405,7 @@ impl PreviewCache {
             }
             let Some(tx) = writer.as_ref() else { return };
             self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Write { generation, key, img, cost: c, series }).is_err() {
+            if tx.send(Write { generation, key, img, cost: c, what }).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 *writer = None;
             }
@@ -386,8 +413,9 @@ impl PreviewCache {
     }
 
     /// The thread that makes the deferred disk writes, one after another; a series' writes wait until it is quiet
-    /// and only its last is made. It holds the cache weakly, so it ends once the cache is dropped (its queue's sender
-    /// with it), writing what it still holds first.
+    /// and only its last is made. An alias of a picture that waits in a series waits as long, and is written after it;
+    /// one whose picture was replaced in its series by another alias's writes the picture itself. It holds the cache
+    /// weakly, so it ends once the cache is dropped (its queue's sender with it), writing what it still holds first.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_writer(self: &Arc<Self>) -> Option<std::sync::mpsc::Sender<Write>> {
         use std::sync::mpsc::RecvTimeoutError;
@@ -401,27 +429,52 @@ impl PreviewCache {
                     if *current == Some(job.generation)
                         && let Some(d) = &me.disk
                     {
-                        d.put(job.key, &job.img);
+                        match &job.what {
+                            What::Picture | What::Series(_) => d.put(job.key, &job.img),
+                            // (an alias that names a later picture by now is left to that one's write)
+                            What::Alias { real, record } => {
+                                if me.still_names(job.key, *real) {
+                                    d.put_alias(job.key, *real, &job.img, record.as_deref().map(|b| (latest_meta_key(job.key), b)));
+                                }
+                            }
+                        }
                     }
                 }
                 queued.fetch_sub(job.cost, Ordering::Relaxed);
             };
             let mut held: std::collections::HashMap<u64, (Write, std::time::Instant)> = std::collections::HashMap::new();
+            // aliases whose picture waits in `held`: alias -> (its write, since when)
+            let mut waiting: std::collections::HashMap<Hash128, (Write, std::time::Instant)> = std::collections::HashMap::new();
             loop {
-                let next = if held.is_empty() { rx.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { rx.recv_timeout(SERIES_QUIET / 4) };
+                let next = if held.is_empty() && waiting.is_empty() {
+                    rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(SERIES_QUIET / 4)
+                };
                 match next {
-                    Ok(job) => match job.series {
-                        Some(series) => {
+                    Ok(job) => match job.what {
+                        What::Series(series) => {
                             // (the image it replaces is never written)
                             if let Some((old, _)) = held.insert(series, (job, std::time::Instant::now())) {
                                 queued.fetch_sub(old.cost, Ordering::Relaxed);
                             }
                         }
-                        None => write(job),
+                        What::Alias { real, .. } => {
+                            // (what the alias named before is not written any more)
+                            if let Some((old, _)) = waiting.remove(&job.key) {
+                                queued.fetch_sub(old.cost, Ordering::Relaxed);
+                            }
+                            if held.values().any(|(w, _)| w.key == real) {
+                                waiting.insert(job.key, (job, std::time::Instant::now()));
+                            } else {
+                                write(job);
+                            }
+                        }
+                        What::Picture => write(job),
                     },
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        for (job, _) in held.into_values() {
+                        for (job, _) in held.into_values().chain(waiting.into_values()) {
                             write(job);
                         }
                         return;
@@ -430,6 +483,14 @@ impl PreviewCache {
                 let quiet: Vec<u64> = held.iter().filter(|(_, (_, at))| at.elapsed() >= SERIES_QUIET).map(|(s, _)| *s).collect();
                 for series in quiet {
                     if let Some((job, _)) = held.remove(&series) {
+                        write(job);
+                    }
+                }
+                let ready = |job: &Write| !matches!(job.what, What::Alias { real, .. } if held.values().any(|(w, _)| w.key == real));
+                let quiet: Vec<Hash128> =
+                    waiting.iter().filter(|(_, (job, at))| at.elapsed() >= SERIES_QUIET && ready(job)).map(|(a, _)| *a).collect();
+                for alias in quiet {
+                    if let Some((job, _)) = waiting.remove(&alias) {
                         write(job);
                     }
                 }
